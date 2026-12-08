@@ -559,14 +559,14 @@ ui <- dashboardPage(
             title = "Chart 4: County Wage Distribution by Region (Ridgeline)",
             status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("chart_4", height = 440),
-            p(tags$b("Insight: "), "Shown for Healthcare: in all 15 states, the orange dot is to the right of the blue one, so the typical worker earns more than the typical county pays. Large-county hospitals employ most of the workforce and pay more. Massachusetts pays the most (about $1,400 a week for the typical worker), while Washington, Georgia, and North Carolina have the widest gaps, showing how concentrated their healthcare pay is.",
+            p(tags$b("Insight: "), "Shown for Healthcare (the default): Northeast counties have the highest median pay, at roughly $1,190 a week, while the Midwest and South sit lowest at about $950 to $975. The Midwest and South curves are also wider, meaning pay varies more from one county to the next. Switch the industry dropdown to compare other sectors.",
               style = "margin-top: 8px; color: #4a5568;")
           ),
           box(
             title = "Chart 5: Typical County vs. Typical Worker by State (Dumbbell)",
             status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("chart_5", height = 440),
-            p(tags$b("Insight: "), "Shown for Healthcare: in all 15 states, the orange dot is to the right of the blue one, so the typical worker earns more than the typical county pays. Large-county hospitals employ most of the workforce and pay more. Massachusetts pays the most (about $1,400 a week for the typical worker), while Georgia, Texas, and North Carolina have some of the widest gaps, showing how concentrated their healthcare pay is.",
+            p(tags$b("Insight: "), "Shown for Healthcare: in all 15 states, the orange dot is to the right of the blue one, so the typical worker earns more than the typical county pays. Large-county hospitals employ most of the workforce and pay more. Massachusetts pays the most (about $1,400 a week for the typical worker), while Washington, Georgia, and North Carolina have the widest gaps, showing how concentrated their healthcare pay is.",
               style = "margin-top: 8px; color: #4a5568;")
           )
         ),
@@ -603,7 +603,14 @@ ui <- dashboardPage(
           box(
             width = 12, status = "primary",
             h3("Task 5B: Linear Regression Model (lm) & Live Predictor", style = "margin-top: 0; font-weight: 600;"),
-            p("TODO: Explain why lm() is appropriate for your chosen variables and write your fitted equation here.", style = "color: #4a5568;")
+            p(tags$b("Question: "), "Can a county's number of businesses, its average workplace size, and its industry predict what workers there earn each week?",
+              style = "color: #4a5568;"),
+            p(tags$b("Model: "), "Target = county average weekly wage (QCEW 2024). Predictors = number of business locations, average workers per business, and industry
+               (Healthcare is the baseline that Tech and Retail are compared against). We take the log of the wage, business count, and workplace size
+               because all three are heavily right-skewed: a few huge counties sit far above the rest. On a log scale the relationships are close to straight lines
+               (see the trend plot), which is what lm() assumes, and the slopes read as percent changes. Each row is one county-industry pair, and the model is fit once when the app starts.",
+              style = "color: #4a5568;"),
+            uiOutput("lm_equation")
           )
         ),
         
@@ -619,10 +626,11 @@ ui <- dashboardPage(
           box(
             title = "Enter Values for Live Prediction (predict())",
             status = "primary", solidHeader = TRUE, width = 4,
-            # TODO: Replace these controls with the exact predictors in your lm()
-            selectInput("pred_industry", "Category / Sector", choices = filter_choices),
-            numericInput("pred_estabs", "Number of Establishments", value = 200, min = 1, max = 50000),
-            sliderInput("pred_wpe", "Workers per Establishment", min = 2, max = 250, value = 25)
+            selectInput("pred_industry", "Industry", choices = filter_choices),
+            numericInput("pred_estabs", "Number of business locations in the county", value = 100, min = 1, max = 50000),
+            sliderInput("pred_wpe", "Average workers per business", min = 1, max = 60, value = 10, step = 1, ticks = FALSE),
+            p("Typical county: about 10 workers per business. The slider stops at 60 because very few real counties go higher, so predictions beyond that would be guesses.",
+              style = "font-size: 12px; color: #64748b;")
           ),
           box(
             title = "Live Prediction & Benchmark Comparison",
@@ -646,13 +654,15 @@ ui <- dashboardPage(
             title = "Linear Trend Plot (geom_smooth(method = 'lm'))",
             status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("lm_trend_plot", height = 330),
-            p(tags$b("Insight: "), "TODO: Interpret the direction and strength of your linear relationship.", style = "margin-top: 8px; color: #4a5568;")
+            p(tags$b("Insight: "), "All three lines slope upward: in every industry, counties with more businesses pay more. Tech's line is both the highest and the steepest, so tech pay climbs fastest as counties get bigger. Together, business count, workplace size, and industry explain about 65% of the differences in county wages (adjusted R² = 0.652). A county with 10% more businesses pays about 1% more per week, and Tech pays about 62% more than Healthcare in a county of the same size while Retail pays about 32% less.",
+              style = "margin-top: 8px; color: #4a5568;")
           ),
           box(
             title = "Residual Diagnostic Plot (Residuals vs. Fitted)",
             status = "primary", solidHeader = TRUE, width = 6,
             plotOutput("lm_resid_plot", height = 330),
-            p(tags$b("Diagnostics & Limitations: "), "TODO: Comment on linearity, spread, outliers, and omitted variables.", style = "margin-top: 8px; color: #4a5568;")
+            p(tags$b("Diagnostics & Limitations: "), "For most counties, the residuals scatter evenly around zero with similar spread, so a straight line on log scales fits well. At the high end (fitted values above about 7.2, roughly $1,300+ a week), the black trend curve bends upward: the model underpredicts the highest-paying counties, mostly large tech hubs. That's because it uses one shared slope for all industries, while the trend plot shows Tech's slope is steeper. A few outliers sit 1 to 2 log points from zero (pay 2.7 to 7 times different from the prediction), likely one large employer in a small county. The model also leaves out cost of living, education levels, and specific employers.",
+              style = "margin-top: 8px; color: #4a5568;")
           )
         )
       )
@@ -847,28 +857,163 @@ server <- function(input, output, session) {
   #   my_lm_tidy   <- broom::tidy(my_lm)
   #   my_lm_aug    <- broom::augment(my_lm, data = your_clean_df)
   # --- YOUR CODE HERE (STEP 7: Fit lm() Model) --------------------------------
+  # Part 5: fit ONCE per session (outside any reactive)
+  # Target: log weekly wage. Predictors: log business count, log workplace size, industry.
+  # log(estabs) + log(workers_per_estab) = log(employment), so together they capture
+  # both "how big is the county's industry" and "how big are its workplaces".
+  # No target leakage: wages are never used to build a predictor.
+  wage_lm <- lm(log(annual_avg_wkly_wage) ~ log(annual_avg_estabs) + log(workers_per_estab) + industry,
+                data = qcew_clean)
   
+  lm_glance <- glance(wage_lm)
+  lm_tidy   <- tidy(wage_lm)
+  lm_aug    <- augment(wage_lm)
   
+  # Plain-English meaning for each coefficient (numbers update automatically)
+  lm_coef_display <- lm_tidy |>
+    mutate(
+      meaning = case_when(
+        term == "(Intercept)" ~
+          "Starting point of the line (Healthcare, 1 business, 1 worker). Not meaningful by itself.",
+        term == "log(annual_avg_estabs)" ~
+          paste0("Holding workplace size and industry fixed, a county with 10% more businesses pays about ",
+                 sprintf("%+.1f%%", 100 * (1.1^estimate - 1)), " per week."),
+        term == "log(workers_per_estab)" ~
+          paste0("Holding business count and industry fixed, workplaces that are 10% bigger pay about ",
+                 sprintf("%+.1f%%", 100 * (1.1^estimate - 1)), " per week."),
+        str_starts(term, "industry") ~
+          paste0("Compared with Healthcare in a county of the same size, ", str_remove(term, "^industry"),
+                 " pays about ", sprintf("%+.0f%%", 100 * (exp(estimate) - 1)), " per week."),
+        TRUE ~ ""
+      ),
+      term = case_when(
+        term == "(Intercept)"            ~ "Intercept",
+        term == "log(annual_avg_estabs)" ~ "log(business locations)",
+        term == "log(workers_per_estab)" ~ "log(workers per business)",
+        TRUE ~ str_replace(term, "^industry", "Industry: ")
+      )
+    )
   # --- END STEP 7 -------------------------------------------------------------
   
-  output$kpi_r2    <- renderValueBox({ valueBox("TODO", "Adjusted R² (from broom::glance)", color = "light-blue", width = NULL) })
-  output$kpi_n     <- renderValueBox({ valueBox("TODO", "Model Sample Size (N)", color = "teal", width = NULL) })
-  output$kpi_fstat <- renderValueBox({ valueBox("TODO", "F-Statistic & p-value", color = "green", width = NULL) })
+  # Fitted equation with real numbers
+  output$lm_equation <- renderUI({
+    b <- coef(wage_lm)
+    tags$p(
+      style = "font-family: monospace; background: #f1f5f9; padding: 10px 12px; border-radius: 6px; color: #1e293b;",
+      sprintf("log(weekly wage) = %.3f %+.3f × log(businesses) %+.3f × log(workers per business) %+.3f × [Tech] %+.3f × [Retail]",
+              b[["(Intercept)"]], b[["log(annual_avg_estabs)"]], b[["log(workers_per_estab)"]],
+              b[["industryInformation Tech Media"]], b[["industryRetail Trade"]])
+    )
+  })
+  
+  output$kpi_r2 <- renderValueBox({
+    valueBox(sprintf("%.3f", lm_glance$adj.r.squared),
+             paste0("Adjusted R² (R² = ", sprintf("%.3f", lm_glance$r.squared), ")"),
+             color = "light-blue", width = NULL)
+  })
+  output$kpi_n <- renderValueBox({
+    valueBox(comma(nobs(wage_lm)), "Model sample size (county-industry rows)",
+             color = "teal", width = NULL)
+  })
+  output$kpi_fstat <- renderValueBox({
+    valueBox(comma(round(lm_glance$statistic)),
+             paste0("F-statistic, p ", ifelse(lm_glance$p.value < 0.001, "< 0.001",
+                                              paste0("= ", signif(lm_glance$p.value, 2)))),
+             color = "green", width = NULL)
+  })
   
   output$lm_coef_table <- renderTable({
-    # TODO: Return broom::tidy(my_lm) with plain-English slope interpretations
-    tibble(Term = "TODO", Estimate = "-", `p-value` = "-", `Plain-English Meaning` = "Run broom::tidy(my_lm) here")
+    lm_coef_display |>
+      transmute(
+        Term                    = term,
+        Estimate                = sprintf("%.3f", estimate),
+        `Std. Error`            = sprintf("%.3f", std.error),
+        `t-statistic`           = sprintf("%.1f", statistic),
+        `p-value`               = ifelse(p.value < 0.001, "< 0.001", sprintf("%.3f", p.value)),
+        `Plain-English Meaning` = meaning
+      )
   }, striped = TRUE, width = "100%")
+  
+  # Live prediction (only predict() is reactive, not lm())
+  pred_ci <- reactive({
+    req(input$pred_estabs, input$pred_estabs >= 1)
+    new_county <- tibble(
+      annual_avg_estabs = input$pred_estabs,
+      workers_per_estab = input$pred_wpe,
+      industry          = input$pred_industry
+    )
+    # Model is on the log scale, so exp() converts back to dollars
+    exp(predict(wage_lm, newdata = new_county, interval = "confidence"))
+  })
   
   output$pred_table <- renderTable({
-    # TODO: Build a 1-row newdata tibble from input$pred_* and call predict(my_lm, newdata, interval = "confidence")
-    tibble(Metric = c("Predicted Wage", "95% Confidence Interval", "Benchmark Comparison"),
-           Value  = c("TODO: call predict(my_lm, newdata)", "TODO", "TODO"))
+    p     <- pred_ci()
+    bench <- task3_summary |> filter(industry == input$pred_industry)
+    tibble(
+      Metric = c("Predicted weekly wage",
+                 "95% confidence interval",
+                 "Implied annual pay (× 52 weeks)",
+                 "Benchmark: typical county in this industry (median)",
+                 "Prediction vs. benchmark"),
+      Value  = c(dollar(p[, "fit"], accuracy = 1),
+                 paste0(dollar(p[, "lwr"], accuracy = 1), " to ", dollar(p[, "upr"], accuracy = 1)),
+                 dollar(52 * p[, "fit"], accuracy = 1),
+                 dollar(bench$unweighted_median, accuracy = 1),
+                 sprintf("%+.0f%%", 100 * (p[, "fit"] / bench$unweighted_median - 1)))
+    )
   }, striped = TRUE, width = "100%")
   
-  output$pred_plot     <- renderPlot({ placeholder_plot("TODO: Plot industry distribution with vertical line at predicted wage") }, res = 96)
-  output$lm_trend_plot <- renderPlot({ placeholder_plot("TODO: Add scatter + geom_smooth(method = 'lm')") }, res = 96)
-  output$lm_resid_plot <- renderPlot({ placeholder_plot("TODO: Add Residuals vs. Fitted diagnostic plot (broom::augment)") }, res = 96)
+  output$pred_plot <- renderPlot({
+    p   <- pred_ci()
+    df  <- qcew_clean |> filter(industry == input$pred_industry)
+    med <- median(df$annual_avg_wkly_wage)
+    
+    ggplot(df, aes(x = annual_avg_wkly_wage)) +
+      annotate("rect", xmin = p[, "lwr"], xmax = p[, "upr"], ymin = -Inf, ymax = Inf,
+               fill = "#D55E00", alpha = 0.2) +
+      geom_density(fill = "#0072B2", alpha = 0.25, color = "#0072B2") +
+      geom_vline(xintercept = med, linetype = "dashed", color = "grey30") +
+      geom_vline(xintercept = p[, "fit"], color = "#D55E00", linewidth = 1.2) +
+      scale_x_log10(labels = label_dollar(accuracy = 1)) +
+      labs(
+        title    = paste0("Your county vs. all ", input$pred_industry, " counties"),
+        subtitle = "Orange line = prediction (shaded = 95% CI) | Dashed line = typical county",
+        x = "Average weekly wage (USD, log scale)", y = "Density (how common)",
+        caption = "Source: U.S. Bureau of Labor Statistics, QCEW 2024"
+      ) +
+      theme_bls()
+  }, res = 96)
+  
+  output$lm_trend_plot <- renderPlot({
+    ggplot(qcew_clean, aes(x = annual_avg_estabs, y = annual_avg_wkly_wage, color = industry)) +
+      geom_point(alpha = 0.15, size = 0.8) +
+      geom_smooth(method = "lm", formula = y ~ x, se = TRUE, linewidth = 1.1) +
+      scale_x_log10(labels = label_comma()) +
+      scale_y_log10(labels = label_dollar(accuracy = 1)) +
+      scale_color_manual(values = okabe_ito, name = NULL) +
+      guides(color = guide_legend(nrow = 2, override.aes = list(alpha = 1, size = 2))) +
+      labs(
+        title    = "Weekly wage vs. number of businesses",
+        subtitle = "Each dot = one county-industry pair | Lines = linear fit (log scales)",
+        x = "Business locations in county (log scale)", y = "Average weekly wage (log scale)",
+        caption = "Source: U.S. Bureau of Labor Statistics, QCEW 2024"
+      ) +
+      theme_bls()
+  }, res = 96)
+  
+  output$lm_resid_plot <- renderPlot({
+    ggplot(lm_aug, aes(x = .fitted, y = .resid)) +
+      geom_point(alpha = 0.2, size = 0.8, color = "#0072B2") +
+      geom_hline(yintercept = 0, color = "#D55E00", linewidth = 1) +
+      geom_smooth(method = "loess", formula = y ~ x, se = FALSE, color = "black", linewidth = 0.8) +
+      labs(
+        title    = "Residuals vs. fitted values",
+        subtitle = "Good fit = points scattered evenly around the orange zero line",
+        x = "Fitted value (log weekly wage)", y = "Residual (actual minus fitted, log)",
+        caption = "Source: U.S. Bureau of Labor Statistics, QCEW 2024"
+      ) +
+      theme_bls()
+  }, res = 96)
 }
 
 # ==============================================================================
