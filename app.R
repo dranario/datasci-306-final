@@ -129,11 +129,12 @@ state_lookup <- tibble(
 #     quits_to_layoffs, workers_per_estab, spread_ratio, pay_skew, Metro Pay Premium)
 # --- YOUR CODE HERE (STEP 1b: Clean, Audit & Engineer Features) --------------
 
+source("clean_data.R")
 
 # --- END STEP 1b -------------------------------------------------------------
 
 # TODO: Replace with real dropdown choices from your cleaned dataset (e.g., sort(unique(qcew_clean$industry_clean)))
-filter_choices <- c("TODO: Load your data in STEP 1")
+filter_choices <- sort(unique(qcew_clean$industry))
 
 # ==============================================================================
 # TODO (STEP 2): RUN YOUR STATISTICAL HYPOTHESIS TEST (Task 5A)
@@ -452,14 +453,20 @@ ui <- dashboardPage(
         fluidRow(
           box(
             title = "Data Cleaning & Audit Summary (Task 2)",
-            status = "warning", solidHeader = TRUE, width = 6,
-            p("TODO: Summarize how you handled missing values (e.g., 2025-10-01 NAs or OEWS suppression), non-county 000/999 rows, territories, and o_group filtering."),
+            status = "warning", solidHeader = TRUE, width = 12,
+            p("All cleaning runs once at app startup. For the county data (QCEW 2024 annual averages), we removed
+               industry totals, statewide and unknown-county rows, and U.S. territories, then kept only positive
+               employment, establishment, and wage values. Extreme small-county outliers are flagged rather than
+               deleted. Healthcare reports fewer counties than Retail because BLS hides data for counties with
+               very few businesses to protect their privacy."),
             tableOutput("audit_table")
-          ),
+          )
+        ),
+        fluidRow(
           box(
             title = "Engineered Features Summary (Task 2)",
-            status = "success", solidHeader = TRUE, width = 6,
-            p("TODO: List the derived features you created (e.g., Real_Wage, workers_per_estab, spread_ratio, Metro Pay Premium)."),
+            status = "success", solidHeader = TRUE, width = 12,
+            p("New columns we calculated from the raw BLS data:"),
             tableOutput("features_table")
           )
         )
@@ -622,32 +629,28 @@ server <- function(input, output, session) {
 
   # --- TAB 1 OUTPUTS (Overview & Data Audit) ---------------------------------
   output$kpi_overview_1 <- renderValueBox({
-    # TODO: Replace with a real dataset count (e.g., comma(nrow(qcew_clean)))
-    valueBox("TODO", "Dataset 1 Clean Rows", color = "light-blue", width = NULL)
+    valueBox(comma(nrow(qcew_clean)), "Clean County-Industry Rows (QCEW 2024)",
+             color = "light-blue", width = NULL)
   })
   output$kpi_overview_2 <- renderValueBox({
-    # TODO: Replace with a second dataset count (e.g., comma(nrow(ts_wide)))
-    valueBox("TODO", "Dataset 2 Clean Rows", color = "teal", width = NULL)
+    valueBox(comma(n_distinct(qcew_clean$area_fips)), "U.S. Counties Covered",
+             color = "teal", width = NULL)
   })
   output$kpi_overview_3 <- renderValueBox({
-    # TODO: Replace with a third high-level KPI (e.g., number of industries, metros, or years)
-    valueBox("TODO", "Groups / Time Span", color = "purple", width = NULL)
+    valueBox(n_distinct(qcew_clean$industry), "Industries Compared",
+             color = "purple", width = NULL)
   })
 
   output$audit_table <- renderTable({
-    # TODO (Task 2): Build a summary tibble of your real audit counts (raw vs. dropped vs. clean)
-    tibble(
-      `Audit Check` = c("TODO: Missing values / 2025-10-01 NAs", "TODO: Non-county / territory / o_group filter"),
-      Result        = c("Add your counts here", "Add your counts here")
-    )
-  }, striped = TRUE, width = "100%")
-
+    audit_qcew |>
+      select(Dataset = dataset, Issue = issue, Action = action,
+             `Rows Removed` = rows_removed)
+  }, striped = TRUE, width = "100%", digits = 0)
+  
   output$features_table <- renderTable({
-    # TODO (Task 2): List the derived features you engineered and what each measures
-    tibble(
-      Feature = c("TODO: Feature 1", "TODO: Feature 2"),
-      Meaning = c("Explain what Feature 1 measures", "Explain what Feature 2 measures")
-    )
+    features_table |>
+      select(Feature = feature, Dataset = dataset,
+             Formula = formula, Meaning = meaning)
   }, striped = TRUE, width = "100%")
 
   # --- TAB 2 OUTPUTS (Interactive Explorer, Task 3 & 6+ Charts) --------------
