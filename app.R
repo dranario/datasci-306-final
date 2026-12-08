@@ -5,7 +5,7 @@
 #   0. Prerequisites: Make sure R (>= 4.1.0, recommended 4.4.x or 4.5.x) and
 #      RStudio Desktop are installed on your computer first, along with the
 #      required packages (run once inside the R Console):
-#        install.packages(c("shiny", "shinydashboard", "tidyverse", "scales", "broom"))
+#        install.packages(c("shiny", "shinydashboard", "tidyverse", "scales", "broom", "ggridges"))
 #   1. Download the BLS CSVs into `data/` (run once in Terminal):
 #        Rscript fetch_bls_data.R
 #   2. Do NOT rename this file - leave it named `app.R` right next to the `data/`
@@ -39,6 +39,7 @@ library(tidyverse)
 library(lubridate)
 library(scales)
 library(broom)
+library(ggridges)
 
 # Shared colorblind-safe ggplot2 theme (feel free to customize)
 theme_bls <- function(base_size = 12) {
@@ -128,13 +129,43 @@ state_lookup <- tibble(
 #   - Engineer derived features for your chosen focus area (e.g., Real_Wage,
 #     quits_to_layoffs, workers_per_estab, spread_ratio, pay_skew, Metro Pay Premium)
 # --- YOUR CODE HERE (STEP 1b: Clean, Audit & Engineer Features) --------------
-
+# QCEW cleaning lives in clean_data.R during development (Part 1).
+# On Thursday, paste its contents here (minus library() and state_lookup).
 source("clean_data.R")
 
 # --- END STEP 1b -------------------------------------------------------------
 
-# TODO: Replace with real dropdown choices from your cleaned dataset (e.g., sort(unique(qcew_clean$industry_clean)))
 filter_choices <- sort(unique(qcew_clean$industry))
+
+# ==============================================================================
+# PART 3: Task 3 weighted vs. unweighted summary (runs once at startup)
+# ==============================================================================
+# Official BLS national totals (US000, private ownership), saved from the
+# BLS QCEW API in the Console, not called live from the app
+us000 <- read_csv("data/us000_check.csv",
+                  col_types = cols(industry_code = col_character()),
+                  show_col_types = FALSE)
+
+task3_summary <- qcew_clean |>
+  group_by(industry, industry_code) |>
+  summarise(
+    counties          = n(),
+    total_emp         = sum(annual_avg_emplvl),
+    unweighted_median = median(annual_avg_wkly_wage),                            # typical county
+    weighted_avg      = sum(total_annual_wages) / (52 * sum(annual_avg_emplvl)), # typical worker
+    .groups = "drop"
+  ) |>
+  mutate(gap_pct = 100 * (weighted_avg / unweighted_median - 1)) |>
+  left_join(us000, by = "industry_code") |>
+  mutate(
+    coverage_pct = 100 * total_emp / us000_emp,                # share of U.S. workers in our clean data
+    vs_us000_pct = 100 * (weighted_avg / us000_wkly_wage - 1)  # how close our weighted avg is to BLS
+  ) |>
+  arrange(desc(gap_pct))
+
+# Okabe-Ito colorblind-safe palette
+okabe_ito <- c("#0072B2", "#009E73", "#CC79A7", "#E69F00",
+               "#56B4E9", "#D55E00", "#F0E442", "#999999")
 
 # ==============================================================================
 # TODO (STEP 2): RUN YOUR STATISTICAL HYPOTHESIS TEST (Task 5A)
@@ -157,9 +188,9 @@ filter_choices <- sort(unique(qcew_clean$industry))
 # ==============================================================================
 ui <- dashboardPage(
   skin = "blue",
-
+  
   dashboardHeader(title = "BLS Final Project", titleWidth = 260),
-
+  
   dashboardSidebar(
     width = 260,
     div(class = "sidebar-section-label", "Navigation"),
@@ -169,7 +200,7 @@ ui <- dashboardPage(
       menuItem("Data Story & Charts",    tabName = "charts",   icon = icon("chart-bar")),
       menuItem("Test, lm() & Predictor", tabName = "model",    icon = icon("calculator"))
     ),
-
+    
     # --- Sidebar Filters for Tab 2 (Charts) ---
     # TODO (STEP 4A): Customize these inputs to match your chosen focus area & charts
     conditionalPanel(
@@ -177,11 +208,11 @@ ui <- dashboardPage(
       div(
         class = "sidebar-filter-card",
         div(class = "sidebar-card-title", icon("sliders-h"), " Chart Filters"),
-        selectInput("selected_industry", "Category / Sector Filter", choices = filter_choices),
-        sliderInput("min_emp", "Minimum County Employment", min = 0, max = 5000, value = 50, step = 50)
+        selectInput("selected_industry", "Industry (Charts 4 & 5, KPI cards)", choices = filter_choices),
+        sliderInput("min_emp", "Minimum County Employment", min = 0, max = 5000, value = 50, step = 50, ticks = FALSE)
       )
     ),
-
+    
     # --- Sidebar Note for Tab 3 (Model) ---
     conditionalPanel(
       condition = "input.tabs == 'model'",
@@ -192,13 +223,13 @@ ui <- dashboardPage(
           style = "font-size: 12px; color: #475569; margin-bottom: 0;")
       )
     ),
-
+    
     div(
       class = "sidebar-footer-note",
       "Source: U.S. Bureau of Labor Statistics (BLS)."
     )
   ),
-
+  
   dashboardBody(
     # --------------------------------------------------------------------------
     # PRE-BUILT RESPONSIVE CSS & JS (OPTIONAL TO EDIT)
@@ -420,7 +451,7 @@ ui <- dashboardPage(
         });
       "))
     ),
-
+    
     tabItems(
       # =======================================================================
       # TAB 1: OVERVIEW & DATA AUDIT (Task 1 & Task 2)
@@ -441,7 +472,7 @@ ui <- dashboardPage(
             )
           )
         ),
-
+        
         # Side-by-side KPI cards (always use width = NULL inside .kpi-row)
         div(
           class = "kpi-row",
@@ -449,7 +480,7 @@ ui <- dashboardPage(
           valueBoxOutput("kpi_overview_2", width = NULL),
           valueBoxOutput("kpi_overview_3", width = NULL)
         ),
-
+        
         fluidRow(
           box(
             title = "Data Cleaning & Audit Summary (Task 2)",
@@ -471,7 +502,7 @@ ui <- dashboardPage(
           )
         )
       ),
-
+      
       # =======================================================================
       # TAB 2: INTERACTIVE DATA STORY & CHARTS (Task 3 + Task 4: 6+ Chart Types)
       # TODO (STEP 4B): Wire your 6+ distinct ggplot2 charts & written insights
@@ -485,23 +516,28 @@ ui <- dashboardPage(
           valueBoxOutput("kpi_weighted_avg", width = NULL),
           valueBoxOutput("kpi_unweighted_med", width = NULL)
         ),
-
-        # Chart 1 + Task 3 Summary Table
+        
+        # Chart 1 + Task 3 Summary Table (Part 3)
         fluidRow(
           box(
-            title = "Chart 1 (Task 3 - Weighted vs. Unweighted): e.g., Violin + Boxplot + Weighted Mean",
-            status = "primary", solidHeader = TRUE, width = 7,
-            plotOutput("chart_1", height = 340),
-            p(tags$b("Insight: "), "TODO: Explain what Chart 1 reveals and note your BLS US000 verification check.", style = "margin-top: 8px; color: #4a5568;")
-          ),
-          box(
-            title = "Task 3 Summary Table (Typical County vs. Typical Worker)",
-            status = "info", solidHeader = TRUE, width = 5,
-            tableOutput("task3_table")
+            title = "Chart 1: Typical County vs. Typical Worker (Violin + Boxplot + Weighted Average)",
+            status = "primary", solidHeader = TRUE, width = 12,
+            plotOutput("chart_1", height = 360),
+            p(tags$b("Insight: "), "Tech has by far the biggest gap: the typical county pays $1,238 a week, but the typical tech worker earns $3,394, which is 174% more. Tech jobs are packed into a small number of high-paying counties, so most counties look nothing like where most tech workers actually are. Retail (+24%) and Healthcare (+21%) exist in nearly every county, so the typical county and typical worker are much closer.",
+              style = "margin-top: 8px; color: #4a5568;")
           )
         ),
-
-        # Charts 2 & 3
+        fluidRow(
+          box(
+            title = "Task 3 Summary: Typical County vs. Typical Worker, Checked Against BLS US000",
+            status = "info", solidHeader = TRUE, width = 12,
+            tableOutput("task3_table"),
+            p(tags$b("BLS check: "), "Our employment-weighted averages land within about 1% of BLS's official national figures (US000): $3,394 vs. $3,355 for Tech, $799 vs. $809 for Retail, and $1,250 vs. $1,243 for Healthcare. They don't match exactly because BLS hides very small counties in the public county file (we cover 87% of U.S. tech workers, 95% of healthcare, and 99% of retail), while its national total still includes them.",
+              style = "margin-top: 8px; color: #4a5568;")
+          )
+        ),
+        
+        # Charts 2 & 3 (Part 2: time series)
         fluidRow(
           box(
             title = "Chart 2: TODO (e.g., Indexed Line or Histogram + Density)",
@@ -516,24 +552,26 @@ ui <- dashboardPage(
             p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 3.", style = "margin-top: 8px; color: #4a5568;")
           )
         ),
-
-        # Charts 4 & 5
+        
+        # Charts 4 & 5 (Part 3: county data)
         fluidRow(
           box(
-            title = "Chart 4: TODO (e.g., Dumbbell Range Plot or Horizontal Bar Chart)",
+            title = "Chart 4: County Wage Distribution by Region (Ridgeline)",
             status = "primary", solidHeader = TRUE, width = 6,
-            plotOutput("chart_4", height = 330),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 4.", style = "margin-top: 8px; color: #4a5568;")
+            plotOutput("chart_4", height = 440),
+            p(tags$b("Insight: "), "Shown for Healthcare: in all 15 states, the orange dot is to the right of the blue one, so the typical worker earns more than the typical county pays. Large-county hospitals employ most of the workforce and pay more. Massachusetts pays the most (about $1,400 a week for the typical worker), while Washington, Georgia, and North Carolina have the widest gaps, showing how concentrated their healthcare pay is.",
+              style = "margin-top: 8px; color: #4a5568;")
           ),
           box(
-            title = "Chart 5: TODO (e.g., Scatter / Bubble Plot or State Density)",
+            title = "Chart 5: Typical County vs. Typical Worker by State (Dumbbell)",
             status = "primary", solidHeader = TRUE, width = 6,
-            plotOutput("chart_5", height = 330),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 5.", style = "margin-top: 8px; color: #4a5568;")
+            plotOutput("chart_5", height = 440),
+            p(tags$b("Insight: "), "Shown for Healthcare: in all 15 states, the orange dot is to the right of the blue one, so the typical worker earns more than the typical county pays. Large-county hospitals employ most of the workforce and pay more. Massachusetts pays the most (about $1,400 a week for the typical worker), while Georgia, Texas, and North Carolina have some of the widest gaps, showing how concentrated their healthcare pay is.",
+              style = "margin-top: 8px; color: #4a5568;")
           )
         ),
-
-        # Chart 6
+        
+        # Chart 6 (Part 2: time series)
         fluidRow(
           box(
             title = "Chart 6: TODO (e.g., Choropleth Map, Treemap, or Beeswarm Plot)",
@@ -543,7 +581,7 @@ ui <- dashboardPage(
           )
         )
       ),
-
+      
       # =======================================================================
       # TAB 3: HYPOTHESIS TEST, LINEAR MODEL (lm) & LIVE PREDICTOR (Task 5)
       # TODO (STEP 5): Update labels & prediction inputs to match your lm()
@@ -559,7 +597,7 @@ ui <- dashboardPage(
             tableOutput("hypothesis_test_table")
           )
         ),
-
+        
         # Task 5B: Model Rationale & Goodness-of-Fit KPIs
         fluidRow(
           box(
@@ -568,14 +606,14 @@ ui <- dashboardPage(
             p("TODO: Explain why lm() is appropriate for your chosen variables and write your fitted equation here.", style = "color: #4a5568;")
           )
         ),
-
+        
         div(
           class = "kpi-row",
           valueBoxOutput("kpi_r2", width = NULL),
           valueBoxOutput("kpi_n", width = NULL),
           valueBoxOutput("kpi_fstat", width = NULL)
         ),
-
+        
         # Live Prediction Inputs + Benchmark Plot
         fluidRow(
           box(
@@ -593,7 +631,7 @@ ui <- dashboardPage(
             tableOutput("pred_table")
           )
         ),
-
+        
         # Coefficient Table + Trend & Residual Diagnostics
         fluidRow(
           box(
@@ -602,7 +640,7 @@ ui <- dashboardPage(
             tableOutput("lm_coef_table")
           )
         ),
-
+        
         fluidRow(
           box(
             title = "Linear Trend Plot (geom_smooth(method = 'lm'))",
@@ -626,7 +664,7 @@ ui <- dashboardPage(
 # TODO (STEP 6): FILL IN YOUR SERVER LOGIC (REACTIVES, CHARTS, TABLES, PREDICT)
 # ==============================================================================
 server <- function(input, output, session) {
-
+  
   # --- TAB 1 OUTPUTS (Overview & Data Audit) ---------------------------------
   output$kpi_overview_1 <- renderValueBox({
     valueBox(comma(nrow(qcew_clean)), "Clean County-Industry Rows (QCEW 2024)",
@@ -640,7 +678,7 @@ server <- function(input, output, session) {
     valueBox(n_distinct(qcew_clean$industry), "Industries Compared",
              color = "purple", width = NULL)
   })
-
+  
   output$audit_table <- renderTable({
     audit_qcew |>
       select(Dataset = dataset, Issue = issue, Action = action,
@@ -652,42 +690,139 @@ server <- function(input, output, session) {
       select(Feature = feature, Dataset = dataset,
              Formula = formula, Meaning = meaning)
   }, striped = TRUE, width = "100%")
-
+  
   # --- TAB 2 OUTPUTS (Interactive Explorer, Task 3 & 6+ Charts) --------------
-  # TODO: Create a reactive() that filters your cleaned dataset using input$selected_industry / input$min_emp
-  # filtered_data <- reactive({ ... })
-
+  # Counties above the employment slider (all industries)
+  filtered_data <- reactive({
+    qcew_clean |> filter(annual_avg_emplvl >= input$min_emp)
+  })
+  
+  # Same, but only the industry picked in the dropdown
+  selected_data <- reactive({
+    filtered_data() |> filter(industry == input$selected_industry)
+  })
+  
   output$kpi_total_emp <- renderValueBox({
-    # TODO: Compute a dynamic summary KPI from your reactive filtered dataset
-    valueBox("TODO", "Active Selection KPI 1", color = "light-blue", width = NULL)
+    df <- selected_data()
+    valueBox(comma(sum(df$annual_avg_emplvl)),
+             paste0(input$selected_industry, " workers in ", comma(nrow(df)), " counties"),
+             color = "light-blue", width = NULL)
   })
   output$kpi_weighted_avg <- renderValueBox({
-    # TODO (Task 3): Compute your weighted average here (e.g., employment-weighted wage or workplace size)
-    valueBox("TODO", "Weighted Average (Task 3)", color = "teal", width = NULL)
+    df <- selected_data()
+    valueBox(dollar(sum(df$total_annual_wages) / (52 * sum(df$annual_avg_emplvl)), accuracy = 1),
+             "Typical worker: weighted avg weekly wage",
+             color = "teal", width = NULL)
   })
   output$kpi_unweighted_med <- renderValueBox({
-    # TODO (Task 3): Compute your unweighted geographic median here
-    valueBox("TODO", "Unweighted Median (Task 3)", color = "purple", width = NULL)
+    df <- selected_data()
+    valueBox(dollar(median(df$annual_avg_wkly_wage), accuracy = 1),
+             "Typical county: median weekly wage",
+             color = "purple", width = NULL)
   })
-
+  
   output$task3_table <- renderTable({
-    # TODO (Task 3): Group by industry/category and compute unweighted median, weighted average, and % gap
-    tibble(
-      Group = "TODO: Group by industry or category",
-      `Unweighted Median` = "TODO",
-      `Weighted Average`  = "TODO",
-      `Gap (%)`           = "TODO"
-    )
+    task3_summary |>
+      transmute(
+        Industry                    = industry,
+        Counties                    = comma(counties),
+        `Typical County (median)`   = dollar(unweighted_median),
+        `Typical Worker (weighted)` = dollar(weighted_avg, accuracy = 1),
+        Gap                         = paste0("+", round(gap_pct), "%"),
+        `BLS US000 Weekly Wage`     = dollar(us000_wkly_wage),
+        `Workers Covered vs. US000` = paste0(round(coverage_pct, 1), "%")
+      )
   }, striped = TRUE, width = "100%")
-
-  # TODO: Replace each placeholder_plot(...) below with your real ggplot2 charts!
-  output$chart_1 <- renderPlot({ placeholder_plot("TODO: Add Chart 1 (e.g., Violin + Boxplot + Weighted Mean)") }, res = 96)
+  
+  # ---- Chart 1: Violin + boxplot + weighted-average marker (Part 3) ----
+  output$chart_1 <- renderPlot({
+    df <- filtered_data()
+    validate(need(nrow(df) >= 10, "Too few counties. Lower the minimum employment slider."))
+    
+    wtd <- df |>
+      group_by(industry) |>
+      summarise(weighted_avg = sum(total_annual_wages) / (52 * sum(annual_avg_emplvl)),
+                .groups = "drop")
+    
+    ggplot(df, aes(x = industry, y = annual_avg_wkly_wage)) +
+      geom_violin(aes(fill = industry), alpha = 0.35, color = NA) +
+      geom_boxplot(width = 0.12, outlier.shape = NA, fill = "white") +
+      geom_point(data = wtd, aes(y = weighted_avg), shape = 23, size = 4,
+                 fill = "#D55E00", color = "black") +
+      scale_fill_manual(values = okabe_ito, guide = "none") +
+      scale_y_log10(labels = label_dollar(accuracy = 1), breaks = c(250, 500, 1000, 2000, 4000, 8000)) +
+      labs(
+        title    = "Typical county vs. typical worker, by industry",
+        subtitle = paste0("Box = county median | Orange diamond = employment-weighted average\n",
+                          "Log scale | Counties with ", comma(input$min_emp), "+ workers"),
+        x = NULL, y = "Average weekly wage (USD)",
+        caption = "Source: U.S. Bureau of Labor Statistics, QCEW 2024 annual averages"
+      ) +
+      theme_bls()
+  }, res = 96)
+  
+  # ---- Charts 2 & 3: Part 2 (time series) ----
   output$chart_2 <- renderPlot({ placeholder_plot("TODO: Add Chart 2 (e.g., Indexed Line or Histogram + Density)") }, res = 96)
   output$chart_3 <- renderPlot({ placeholder_plot("TODO: Add Chart 3 (e.g., Calendar Heatmap or Faceted Small Multiples)") }, res = 96)
-  output$chart_4 <- renderPlot({ placeholder_plot("TODO: Add Chart 4 (e.g., Dumbbell Range or Horizontal Bar Chart)") }, res = 96)
-  output$chart_5 <- renderPlot({ placeholder_plot("TODO: Add Chart 5 (e.g., Scatter / Bubble Plot or State Density)") }, res = 96)
+  
+  # ---- Chart 4: Ridgeline of county wages by region (Part 3) ----
+  output$chart_4 <- renderPlot({
+    df <- selected_data()
+    validate(need(nrow(df) >= 20, "Too few counties. Lower the minimum employment slider."))
+    
+    ggplot(df, aes(x = annual_avg_wkly_wage,
+                   y = fct_rev(factor(region, levels = c("Northeast", "Midwest", "South", "West"))),
+                   fill = region)) +
+      geom_density_ridges(alpha = 0.7, scale = 1.1, quantile_lines = TRUE, quantiles = 2) +
+      scale_fill_manual(values = okabe_ito, guide = "none") +
+      scale_x_continuous(labels = dollar) +
+      coord_cartesian(xlim = c(NA, quantile(df$annual_avg_wkly_wage, 0.99))) +
+      labs(
+        title    = paste0(input$selected_industry, ": county wages by region"),
+        subtitle = "Vertical line = regional median (top 1% of counties trimmed from view)",
+        x = "Average weekly wage (USD)", y = NULL,
+        caption = "Source: U.S. Bureau of Labor Statistics, QCEW 2024"
+      ) +
+      theme_bls()
+  }, res = 96)
+  
+  # ---- Chart 5: Dumbbell, median vs. weighted avg in 15 largest states (Part 3) ----
+  output$chart_5 <- renderPlot({
+    df <- selected_data()
+    validate(need(nrow(df) >= 20, "Too few counties. Lower the minimum employment slider."))
+    
+    state_gap <- df |>
+      group_by(state_abbr) |>
+      summarise(
+        typical_county = median(annual_avg_wkly_wage),
+        typical_worker = sum(total_annual_wages) / (52 * sum(annual_avg_emplvl)),
+        emp            = sum(annual_avg_emplvl),
+        .groups = "drop"
+      ) |>
+      slice_max(emp, n = 15) |>
+      mutate(state_abbr = fct_reorder(state_abbr, typical_worker))
+    
+    ggplot(state_gap, aes(y = state_abbr)) +
+      geom_segment(aes(x = typical_county, xend = typical_worker, yend = state_abbr),
+                   color = "grey65", linewidth = 1.3) +
+      geom_point(aes(x = typical_county, color = "Typical county (median)"), size = 3) +
+      geom_point(aes(x = typical_worker, color = "Typical worker (weighted)"), size = 3) +
+      scale_color_manual(values = c("Typical county (median)"   = "#0072B2",
+                                    "Typical worker (weighted)" = "#D55E00"),
+                         name = NULL) +
+      scale_x_continuous(labels = dollar) +
+      labs(
+        title    = paste0(input$selected_industry, ": the gap inside each state"),
+        subtitle = "15 states with the most workers in this industry",
+        x = "Average weekly wage (USD)", y = NULL,
+        caption = "Source: U.S. Bureau of Labor Statistics, QCEW 2024"
+      ) +
+      theme_bls()
+  }, res = 96)
+  
+  # ---- Chart 6: Part 2 (time series) ----
   output$chart_6 <- renderPlot({ placeholder_plot("TODO: Add Chart 6 (e.g., Choropleth Map, Treemap, or Beeswarm Plot)") }, res = 96)
-
+  
   # --- TAB 3A OUTPUT: STATISTICAL HYPOTHESIS TEST (Task 5A) ------------------
   output$hypothesis_test_table <- renderTable({
     # TODO: Replace with your real t.test(), aov(), chisq.test(), or cor.test() results
@@ -698,7 +833,7 @@ server <- function(input, output, session) {
       `Plain-English Conclusion` = "TODO: Explain what the p-value means in everyday terms"
     )
   }, striped = TRUE, width = "100%")
-
+  
   # ============================================================================
   # TODO (STEP 7 - LAST, AFTER EDA): MODEL BUILDING (lm()), DIAGNOSTICS & PREDICT
   # ============================================================================
@@ -712,25 +847,25 @@ server <- function(input, output, session) {
   #   my_lm_tidy   <- broom::tidy(my_lm)
   #   my_lm_aug    <- broom::augment(my_lm, data = your_clean_df)
   # --- YOUR CODE HERE (STEP 7: Fit lm() Model) --------------------------------
-
-
+  
+  
   # --- END STEP 7 -------------------------------------------------------------
-
+  
   output$kpi_r2    <- renderValueBox({ valueBox("TODO", "Adjusted R² (from broom::glance)", color = "light-blue", width = NULL) })
   output$kpi_n     <- renderValueBox({ valueBox("TODO", "Model Sample Size (N)", color = "teal", width = NULL) })
   output$kpi_fstat <- renderValueBox({ valueBox("TODO", "F-Statistic & p-value", color = "green", width = NULL) })
-
+  
   output$lm_coef_table <- renderTable({
     # TODO: Return broom::tidy(my_lm) with plain-English slope interpretations
     tibble(Term = "TODO", Estimate = "-", `p-value` = "-", `Plain-English Meaning` = "Run broom::tidy(my_lm) here")
   }, striped = TRUE, width = "100%")
-
+  
   output$pred_table <- renderTable({
     # TODO: Build a 1-row newdata tibble from input$pred_* and call predict(my_lm, newdata, interval = "confidence")
     tibble(Metric = c("Predicted Wage", "95% Confidence Interval", "Benchmark Comparison"),
            Value  = c("TODO: call predict(my_lm, newdata)", "TODO", "TODO"))
   }, striped = TRUE, width = "100%")
-
+  
   output$pred_plot     <- renderPlot({ placeholder_plot("TODO: Plot industry distribution with vertical line at predicted wage") }, res = 96)
   output$lm_trend_plot <- renderPlot({ placeholder_plot("TODO: Add scatter + geom_smooth(method = 'lm')") }, res = 96)
   output$lm_resid_plot <- renderPlot({ placeholder_plot("TODO: Add Residuals vs. Fitted diagnostic plot (broom::augment)") }, res = 96)
