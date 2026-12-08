@@ -129,9 +129,160 @@ state_lookup <- tibble(
 #   - Engineer derived features for your chosen focus area (e.g., Real_Wage,
 #     quits_to_layoffs, workers_per_estab, spread_ratio, pay_skew, Metro Pay Premium)
 # --- YOUR CODE HERE (STEP 1b: Clean, Audit & Engineer Features) --------------
-# QCEW cleaning lives in clean_data.R during development (Part 1).
-# On Thursday, paste its contents here (minus library() and state_lookup).
-source("clean_data.R")
+# ---- Part 1: QCEW county data cleaning (bls_qcew_county.csv) ----
+
+# Step 0: Read raw data (force FIPS + codes to text so "01001" keeps its leading zero)
+qcew_raw <- read_csv(
+  "data/bls_qcew_county.csv",
+  col_types = cols(area_fips = col_character(),
+                   industry_code = col_character(),
+                   qtr = col_character()),
+  show_col_types = FALSE
+)
+
+# Step 1: Drop Total_All_Industries (would double-count workers)
+step1 <- qcew_raw |>
+  filter(industry_label != "Total_All_Industries")
+
+# Step 2: Drop non-county rows (statewide "000", unknown "999")
+step2 <- step1 |>
+  filter(!str_detect(area_fips, "(000|999)$"))
+
+# Step 3: Keep 50 states + DC only (drop PR "72", VI "78")
+step3 <- step2 |>
+  filter(str_sub(area_fips, 1, 2) <= "56")
+
+# Step 4: Drop missing / zero / negative values
+# (filter() also drops NAs, since NA > 0 is not TRUE)
+step4 <- step3 |>
+  filter(annual_avg_emplvl > 0,
+         annual_avg_estabs > 0,
+         annual_avg_wkly_wage > 0)
+
+# Step 5: Clean labels, add state info, engineer features
+qcew_clean <- step4 |>
+  mutate(
+    state_fips        = str_sub(area_fips, 1, 2),
+    industry          = str_replace_all(industry_label, "_", " "),
+    workers_per_estab = annual_avg_emplvl / annual_avg_estabs
+  ) |>
+  left_join(state_lookup, by = "state_fips") |>
+  # Flag extreme upper-tail values within each industry (Q3 + 3*IQR rule)
+  group_by(industry) |>
+  mutate(
+    wpe_outlier  = workers_per_estab >
+      quantile(workers_per_estab, 0.75) + 3 * IQR(workers_per_estab),
+    wage_outlier = annual_avg_wkly_wage >
+      quantile(annual_avg_wkly_wage, 0.75) + 3 * IQR(annual_avg_wkly_wage)
+  ) |>
+  ungroup()
+
+# Counties reported per industry (shows disclosure suppression)
+county_counts <- qcew_clean |>
+  count(industry, name = "counties_reported") |>
+  arrange(desc(counties_reported))
+
+# Audit table for Tab 1
+audit_qcew <- tibble(
+  dataset = "bls_qcew_county.csv",
+  issue = c(
+    "Total_All_Industries rows mixed in with individual industries",
+    "Statewide (000) and unknown-county (999) FIPS rows",
+    "U.S. territories (Puerto Rico 72, Virgin Islands 78)",
+    "Missing, zero, or negative employment / establishments / wages",
+    "Leading zeros in area_fips (e.g. 01001)",
+    "Fewer counties reported for some industries",
+    "Extreme upper-tail outliers in small counties"
+  ),
+  action = c(
+    "Removed to avoid double-counting workers",
+    "Removed with end-anchored regex (000|999)$",
+    "Kept state FIPS <= 56 (50 states + DC)",
+    "Removed so ratios and log scales work",
+    "Read area_fips as character, not number",
+    "Kept as is; documented (BLS suppresses small counties for privacy)",
+    paste0("Flagged, not removed (", sum(qcew_clean$wpe_outlier), " workplace-size and ",
+           sum(qcew_clean$wage_outlier), " wage outliers); filter with wpe_outlier / wage_outlier")
+  ),
+  rows_removed = c(
+    nrow(qcew_raw) - nrow(step1),
+    nrow(step1)    - nrow(step2),
+    nrow(step2)    - nrow(step3),
+    nrow(step3)    - nrow(step4),
+    0, 0, 0
+  )
+)
+
+# Engineered features table for Tab 1
+features_table <- tibble(
+  feature = c("Real_Wage", "quits_to_layoffs", "workers_per_estab"),
+  dataset = c("bls_timeseries.csv", "bls_timeseries.csv", "bls_qcew_county.csv"),
+  formula = c("Avg_Hourly_Earnings_Private * (CPI_base / CPI_All_Items)",
+              "JOLTS_Quits_k / JOLTS_Layoffs_Discharges_k",
+              "annual_avg_emplvl / annual_avg_estabs"),
+  meaning = c("Hourly pay adjusted for inflation (Dec 2025 dollars)",
+              "Above 1 = workers quitting faster than being laid off",
+              "Average number of workers per business location")
+)
+
+# Clean up temporary step tables
+rm(step1, step2, step3, step4)
+
+# ---- Part 2: Time series cleaning (bls_timeseries.csv) ----
+ts_raw <- read_csv("data/bls_timeseries.csv", show_col_types = FALSE)
+
+# Long -> wide: one column per metric, one row per month.
+# Oct 2025 stays as an NA row (2025 shutdown) so lag(12) still compares
+# each month to the SAME month one year earlier.
+ts_wide <- ts_raw |>
+  select(date, metric, value) |>
+  pivot_wider(names_from = metric, values_from = value) |>
+  arrange(date) |>
+  mutate(
+    year  = year(date),
+    month = month(date, label = TRUE, abbr = TRUE)   # ordered Jan..Dec for the heatmap
+  )
+
+# Real wage in December 2025 dollars
+cpi_base <- ts_wide$CPI_All_Items[ts_wide$date == as.Date("2025-12-01")]
+
+ts_wide <- ts_wide |>
+  mutate(
+    Real_Wage        = Avg_Hourly_Earnings_Private * (cpi_base / CPI_All_Items),
+    quits_to_layoffs = JOLTS_Quits_k / JOLTS_Layoffs_Discharges_k,
+    wage_yoy_pct     = 100 * (Avg_Hourly_Earnings_Private / lag(Avg_Hourly_Earnings_Private, 12) - 1),
+    cpi_yoy_pct      = 100 * (CPI_All_Items / lag(CPI_All_Items, 12) - 1)
+  )
+
+n_ts_missing <- sum(is.na(ts_raw$value))
+
+audit_ts <- tibble(
+  dataset = "bls_timeseries.csv",
+  issue = c(
+    paste0("Oct 2025 missing for 5 CPI series + unemployment rate (", n_ts_missing,
+           " values; 2025 lapse in appropriations)"),
+    "Long format mixing dollars, %, thousands, and CPI index points",
+    "Year-over-year % change needs the same month one year earlier"
+  ),
+  action = c(
+    "Kept Oct 2025 as an NA row (not dropped) so lag(12) stays aligned; Real_Wage and inflation are NA that month; gap shown on charts",
+    "Pivoted wide (one column per series); charts use Index = 100 or separate y-axes so units never share an axis",
+    "Sorted by date before lag(12); first 12 months (2015) have no YoY value"
+  ),
+  rows_removed = c(0, 0, 0)
+)
+
+audit_all <- bind_rows(audit_qcew, audit_ts)
+
+features_all <- bind_rows(
+  features_table,
+  tibble(
+    feature = c("wage_yoy_pct", "cpi_yoy_pct"),
+    dataset = "bls_timeseries.csv",
+    formula = c("100 * (wage / lag(wage, 12) - 1)", "100 * (CPI_All_Items / lag(CPI_All_Items, 12) - 1)"),
+    meaning = c("Hourly pay growth vs. same month last year (%)", "Inflation vs. same month last year (%)")
+  )
+)
 
 # --- END STEP 1b -------------------------------------------------------------
 
@@ -178,8 +329,22 @@ okabe_ito <- c("#0072B2", "#009E73", "#CC79A7", "#E69F00",
 #   my_test <- aov(your_outcome ~ your_group, data = your_clean_df)  # or t.test / chisq.test / cor.test
 #   my_test_summary <- broom::tidy(my_test)
 # --- YOUR CODE HERE (STEP 2: Statistical Hypothesis Test) --------------------
+# Part 2: Welch two-sample t-test on real hourly wage (Dec 2025 dollars)
+# 2015-2019 (pre-COVID) vs. 2021-2025 (post-COVID). 2020 is left out because
+# the COVID shock temporarily inflated average pay (low-wage jobs disappeared first).
+rw_test_df <- ts_wide |>
+  filter(!is.na(Real_Wage), year != 2020) |>
+  mutate(period = if_else(year <= 2019, "2015-2019", "2021-2025"))
 
+real_wage_test <- t.test(Real_Wage ~ period, data = rw_test_df)   # Welch by default
 
+rw_means <- rw_test_df |>
+  group_by(period) |>
+  summarise(mean_rw = mean(Real_Wage), n = n(), .groups = "drop")
+
+rw_diff <- rw_means$mean_rw[rw_means$period == "2021-2025"] -
+  rw_means$mean_rw[rw_means$period == "2015-2019"]
+rw_ci   <- -rev(real_wage_test$conf.int)   # flip so it's (2021-2025) minus (2015-2019)
 # --- END STEP 2 --------------------------------------------------------------
 
 
@@ -209,7 +374,16 @@ ui <- dashboardPage(
         class = "sidebar-filter-card",
         div(class = "sidebar-card-title", icon("sliders-h"), " Chart Filters"),
         selectInput("selected_industry", "Industry (Charts 4 & 5, KPI cards)", choices = filter_choices),
-        sliderInput("min_emp", "Minimum County Employment", min = 0, max = 5000, value = 50, step = 50, ticks = FALSE)
+        sliderInput("min_emp", "Minimum County Employment", min = 0, max = 5000, value = 50, step = 50, ticks = FALSE),
+        hr(),
+        sliderInput("ts_years", "Years shown (Charts 2, 3, 6)", min = 2015, max = 2025,
+                    value = c(2015, 2025), step = 1, sep = "", ticks = FALSE),
+        checkboxGroupInput("cpi_series", "Price categories (Chart 2)",
+                           choices  = c("Shelter", "Food", "Energy", "All items"),
+                           selected = c("Shelter", "Food", "Energy")),
+        radioButtons("heat_metric", "Heatmap measure (Chart 3)",
+                     choices = c("Unemployment rate (%)"         = "Unemployment_Rate_Pct",
+                                 "Inflation, year-over-year (%)" = "cpi_yoy_pct"))
       )
     ),
     
@@ -462,13 +636,19 @@ ui <- dashboardPage(
         fluidRow(
           box(
             width = 12, status = "primary",
-            h3("TODO: Your Project Title Here (BLS Labor Market Data Story)", style = "margin-top: 0; font-weight: 600;"),
-            p("TODO: Briefly state your Task 1 Focus Area (e.g., Wages/Inflation/Turnover, Industry Spotlight, Geographic Divide, or Career Earnings) and which 2+ BLS datasets you are analyzing.",
+            h3("Where Work Pays: U.S. Wages, Inflation, and Geography (2015-2025)", style = "margin-top: 0; font-weight: 600;"),
+            p(tags$b("Focus: Wages, Inflation & Job Turnover. "),
+              "Did paychecks keep up with rising prices over the last decade, and does where you work change what you earn? We combine two
+               Bureau of Labor Statistics datasets: a monthly national time series (hourly pay, consumer prices, unemployment, and job openings,
+               hires, quits, and layoffs from January 2015 to December 2025) and county-level QCEW data (2024 jobs and weekly wages for Tech,
+               Healthcare, and Retail in about 3,100 U.S. counties).",
               style = "color: #4a5568;"),
+            p(tags$b("Research questions:"), style = "margin-bottom: 4px;"),
             tags$ol(
-              tags$li("TODO: Research Question 1..."),
-              tags$li("TODO: Research Question 2..."),
-              tags$li("TODO: Research Question 3...")
+              tags$li("Have private-sector wages kept up with inflation, especially for shelter, food, and energy? (Chart 2, hypothesis test)"),
+              tags$li("How did unemployment, hiring, quitting, and layoffs change around 2020 and after? (Charts 3 and 6)"),
+              tags$li("How unequal are county wages within each industry, and how different is the typical worker from the typical county? (Charts 1, 4, 5 and the Task 3 table)"),
+              tags$li("Can a county's number of businesses, average workplace size, and industry predict its weekly wages? (Tab 3 model)")
             )
           )
         ),
@@ -489,7 +669,8 @@ ui <- dashboardPage(
                industry totals, statewide and unknown-county rows, and U.S. territories, then kept only positive
                employment, establishment, and wage values. Extreme small-county outliers are flagged rather than
                deleted. Healthcare reports fewer counties than Retail because BLS hides data for counties with
-               very few businesses to protect their privacy."),
+               very few businesses to protect their privacy. For the monthly time series (2015-2025), we reshaped it to one column per
+               series and kept the October 2025 shutdown gap as a missing month instead of deleting it, so year-over-year comparisons stay lined up."),
             tableOutput("audit_table")
           )
         ),
@@ -540,16 +721,18 @@ ui <- dashboardPage(
         # Charts 2 & 3 (Part 2: time series)
         fluidRow(
           box(
-            title = "Chart 2: TODO (e.g., Indexed Line or Histogram + Density)",
+            title = "Chart 2: Wages vs. Prices, Indexed to 100 (Multi-Series Line)",
             status = "primary", solidHeader = TRUE, width = 6,
-            plotOutput("chart_2", height = 330),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 2.", style = "margin-top: 8px; color: #4a5568;")
+            plotOutput("chart_2", height = 400),
+            p(tags$b("Insight: "), "From 2015 to 2025, average hourly pay rose about 50%, roughly matching shelter (about 53%) and staying ahead of food and energy (about 40 to 45%). Pay pulled ahead of food for the whole period, but rent and housing costs grew just a little faster than paychecks. Energy is the wild card: it dropped below 2015 levels in 2016 and 2020, then spiked to about 65% above 2015 in mid-2022. The sudden jump in pay in spring 2020 is not a raise: many low-wage workers lost their jobs, which pushed the average up.",
+              style = "margin-top: 8px; color: #4a5568;")
           ),
           box(
-            title = "Chart 3: TODO (e.g., Calendar Heatmap or Faceted Small Multiples)",
+            title = "Chart 3: Month-by-Month Pattern (Calendar Heatmap)",
             status = "primary", solidHeader = TRUE, width = 6,
-            plotOutput("chart_3", height = 330),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 3.", style = "margin-top: 8px; color: #4a5568;")
+            plotOutput("chart_3", height = 400),
+            p(tags$b("Insight: "), "Unemployment fell steadily from 2015 to 2019, then exploded in April 2020 when COVID shut down the economy (the single darkest cell, near 15%). It took about two years to come back down, and 2022 to 2024 are among the lightest rows, meaning unemployment was as low as before the pandemic. 2025 runs slightly darker than 2023. October 2025 is grey because BLS did not publish that month during the government shutdown. Switch to the inflation view to see the 2021-2022 price surge.",
+              style = "margin-top: 8px; color: #4a5568;")
           )
         ),
         
@@ -574,10 +757,11 @@ ui <- dashboardPage(
         # Chart 6 (Part 2: time series)
         fluidRow(
           box(
-            title = "Chart 6: TODO (e.g., Choropleth Map, Treemap, or Beeswarm Plot)",
+            title = "Chart 6: Job Openings, Hires, Quits & Layoffs (Faceted Small Multiples)",
             status = "primary", solidHeader = TRUE, width = 12,
             plotOutput("chart_6", height = 340),
-            p(tags$b("Insight: "), "TODO: Write your plain-English insight for Chart 6.", style = "margin-top: 8px; color: #4a5568;")
+            p(tags$b("Insight: "), "Job openings climbed slowly before COVID, crashed in spring 2020, then shot up to about 12 million in early 2022, nearly double their 2015 level. Quits peaked at about 4.5 million a month at the same time (the \"Great Resignation\"), while layoffs stayed near record lows outside one huge spike in March-April 2020. That means in 2022 workers were quitting roughly three times as often as they were being laid off, which gave them leverage to push for raises. Since then, openings, hires, and quits have all cooled back toward pre-pandemic levels.",
+              style = "margin-top: 8px; color: #4a5568;")
           )
         )
       ),
@@ -593,7 +777,11 @@ ui <- dashboardPage(
           box(
             title = "Task 5A: Statistical Hypothesis Test (t.test, aov, chisq.test, or cor.test)",
             status = "warning", solidHeader = TRUE, width = 12,
-            p("TODO: State your H0 and H1 in plain English, show your test result, and explain what it means in everyday terms."),
+            p(tags$b("Question: "), "After adjusting for inflation, did the average worker's hourly pay buy more in 2021-2025 than it did in 2015-2019?"),
+            p(tags$b("H0 (null): "), "Average real hourly pay (in December 2025 dollars) was the same in both periods. Any difference is just random month-to-month noise."),
+            p(tags$b("H1 (alternative): "), "Average real hourly pay was different in 2021-2025 than in 2015-2019."),
+            p("2020 is left out because COVID temporarily pushed the average up: low-wage workers lost their jobs first, so the workers left in the data earned more on average.",
+              style = "color: #64748b; font-size: 13px;"),
             tableOutput("hypothesis_test_table")
           )
         ),
@@ -685,18 +873,18 @@ server <- function(input, output, session) {
              color = "teal", width = NULL)
   })
   output$kpi_overview_3 <- renderValueBox({
-    valueBox(n_distinct(qcew_clean$industry), "Industries Compared",
+    valueBox(nrow(ts_wide), "Months of national data (Jan 2015 to Dec 2025)",
              color = "purple", width = NULL)
   })
   
   output$audit_table <- renderTable({
-    audit_qcew |>
+    audit_all |>
       select(Dataset = dataset, Issue = issue, Action = action,
              `Rows Removed` = rows_removed)
   }, striped = TRUE, width = "100%", digits = 0)
   
   output$features_table <- renderTable({
-    features_table |>
+    features_all |>
       select(Feature = feature, Dataset = dataset,
              Formula = formula, Meaning = meaning)
   }, striped = TRUE, width = "100%")
@@ -771,9 +959,74 @@ server <- function(input, output, session) {
       theme_bls()
   }, res = 96)
   
-  # ---- Charts 2 & 3: Part 2 (time series) ----
-  output$chart_2 <- renderPlot({ placeholder_plot("TODO: Add Chart 2 (e.g., Indexed Line or Histogram + Density)") }, res = 96)
-  output$chart_3 <- renderPlot({ placeholder_plot("TODO: Add Chart 3 (e.g., Calendar Heatmap or Faceted Small Multiples)") }, res = 96)
+  # ---- Part 2: time series window shared by charts 2, 3, 6 ----
+  ts_window <- reactive({
+    ts_wide |> filter(year >= input$ts_years[1], year <= input$ts_years[2])
+  })
+  
+  # ---- Chart 2: Indexed multi-series line (Part 2) ----
+  output$chart_2 <- renderPlot({
+    df <- ts_window() |>
+      select(date,
+             `Hourly pay` = Avg_Hourly_Earnings_Private,
+             Shelter      = CPI_Shelter,
+             Food         = CPI_Food,
+             Energy       = CPI_Energy,
+             `All items`  = CPI_All_Items) |>
+      pivot_longer(-date, names_to = "series", values_to = "value") |>
+      filter(series %in% c("Hourly pay", input$cpi_series)) |>
+      group_by(series) |>
+      arrange(date, .by_group = TRUE) |>
+      mutate(index = 100 * value / first(value)) |>   # every line starts at 100
+      ungroup() |>
+      mutate(is_pay = series == "Hourly pay")
+    
+    validate(need(n_distinct(df$date) >= 12, "Pick a window of at least one full year."))
+    
+    gap_in_window <- input$ts_years[2] >= 2025
+    
+    ggplot(df, aes(x = date, y = index, color = series, linewidth = is_pay)) +
+      geom_hline(yintercept = 100, color = "grey60") +
+      (if (gap_in_window) geom_vline(xintercept = as.Date("2025-10-01"), linetype = "dotted", color = "grey40")) +
+      geom_line(na.rm = TRUE) +
+      scale_linewidth_manual(values = c(`TRUE` = 1.6, `FALSE` = 0.8), guide = "none") +
+      scale_color_manual(values = c("Hourly pay" = "black", Shelter = "#0072B2", Food = "#009E73",
+                                    Energy = "#D55E00", `All items` = "#CC79A7"),
+                         name = NULL) +
+      labs(
+        title    = "Is pay keeping up with prices?",
+        subtitle = paste0("Index = 100 in Jan ", input$ts_years[1], " | Thick black line = average hourly pay"),
+        x = NULL, y = paste0("Index (Jan ", input$ts_years[1], " = 100)"),
+        caption = paste0("Source: U.S. Bureau of Labor Statistics (CES, CPI-U)",
+                         if (gap_in_window) "\nDotted line = Oct 2025, no CPI data (2025 shutdown)" else "")
+      ) +
+      theme_bls()
+  }, res = 96)
+  
+  # ---- Chart 3: Calendar heatmap (Part 2) ----
+  output$chart_3 <- renderPlot({
+    is_unemp <- input$heat_metric == "Unemployment_Rate_Pct"
+    
+    df <- ts_window() |>
+      transmute(year, month, value = .data[[input$heat_metric]])
+    if (!is_unemp) df <- df |> filter(year >= 2016)   # YoY needs a year of history
+    
+    validate(need(nrow(df) > 0, "No data in this window (inflation YoY starts in 2016)."))
+    
+    ggplot(df, aes(x = month, y = factor(year, levels = rev(sort(unique(year)))), fill = value)) +
+      geom_tile(color = "white", linewidth = 0.6) +
+      geom_text(data = filter(df, is.na(value)), label = "n/a", size = 3, color = "grey25") +
+      scale_fill_viridis_c(option = "magma", direction = -1, na.value = "grey85",
+                           name = if (is_unemp) "Unemployment (%)" else "Inflation YoY (%)") +
+      labs(
+        title    = if (is_unemp) "Unemployment rate, month by month" else "Inflation (vs. a year earlier), month by month",
+        subtitle = "Darker = higher | Grey n/a = Oct 2025, no data (2025 shutdown)",
+        x = NULL, y = NULL,
+        caption = "Source: U.S. Bureau of Labor Statistics (CPS, CPI-U)"
+      ) +
+      theme_bls() +
+      theme(panel.grid = element_blank(), legend.key.width = unit(1.4, "cm"))
+  }, res = 96)
   
   # ---- Chart 4: Ridgeline of county wages by region (Part 3) ----
   output$chart_4 <- renderPlot({
@@ -831,16 +1084,70 @@ server <- function(input, output, session) {
   }, res = 96)
   
   # ---- Chart 6: Part 2 (time series) ----
-  output$chart_6 <- renderPlot({ placeholder_plot("TODO: Add Chart 6 (e.g., Choropleth Map, Treemap, or Beeswarm Plot)") }, res = 96)
+  output$chart_6 <- renderPlot({
+    df <- ts_window() |>
+      select(date,
+             `Job openings`         = JOLTS_Job_Openings_k,
+             Hires                  = JOLTS_Hires_k,
+             Quits                  = JOLTS_Quits_k,
+             `Layoffs & discharges` = JOLTS_Layoffs_Discharges_k) |>
+      pivot_longer(-date, names_to = "series", values_to = "value") |>
+      mutate(series = factor(series, levels = c("Job openings", "Hires", "Quits", "Layoffs & discharges")))
+    
+    validate(need(n_distinct(df$date) >= 12, "Pick a window of at least one full year."))
+    
+    covid_in_window <- input$ts_years[1] <= 2020 && input$ts_years[2] >= 2020
+    
+    ggplot(df, aes(x = date, y = value / 1000)) +
+      (if (covid_in_window) annotate("rect", xmin = as.Date("2020-03-01"), xmax = as.Date("2020-04-30"),
+                                     ymin = -Inf, ymax = Inf, fill = "grey60", alpha = 0.3)) +
+      geom_line(color = "#0072B2", linewidth = 0.9, na.rm = TRUE) +
+      facet_wrap(~ series, nrow = 1, scales = "free_y") +
+      scale_x_date(breaks = breaks_pretty(4), date_labels = "%Y") +
+      scale_y_continuous(labels = label_number(accuracy = 0.1, suffix = "M")) +
+      labs(
+        title    = "Job openings, hires, quits, and layoffs each month",
+        subtitle = paste0("Each panel has its own y-axis",
+                          if (covid_in_window) " | Grey band = COVID shock (Mar-Apr 2020)" else ""),
+        x = NULL, y = "Millions per month",
+        caption = "Source: U.S. Bureau of Labor Statistics (JOLTS)"
+      ) +
+      theme_bls()
+  }, res = 96)
   
   # --- TAB 3A OUTPUT: STATISTICAL HYPOTHESIS TEST (Task 5A) ------------------
   output$hypothesis_test_table <- renderTable({
-    # TODO: Replace with your real t.test(), aov(), chisq.test(), or cor.test() results
+    n_pre  <- rw_means$n[rw_means$period == "2015-2019"]
+    n_post <- rw_means$n[rw_means$period == "2021-2025"]
+    m_pre  <- rw_means$mean_rw[rw_means$period == "2015-2019"]
+    m_post <- rw_means$mean_rw[rw_means$period == "2021-2025"]
+    p      <- real_wage_test$p.value
+    reject <- p < 0.05
+    p_txt  <- ifelse(p < 0.001, "p < 0.001", paste0("p = ", signif(p, 2)))
+    
     tibble(
-      Test = "TODO: Your Module 18 Test",
-      `H0 vs. H1` = "TODO: State H0 and H1 in plain English",
-      `Statistic & p-value` = "TODO",
-      `Plain-English Conclusion` = "TODO: Explain what the p-value means in everyday terms"
+      Item = c("Test",
+               "Variable & groups",
+               "Group averages",
+               "Test statistic & p-value",
+               "Decision at alpha = 0.05",
+               "Plain-English conclusion"),
+      Result = c(
+        "Welch two-sample t-test: t.test(Real_Wage ~ period)",
+        paste0("Real hourly wage (Dec 2025 dollars): 2015-2019 (n = ", n_pre, " months) vs. 2021-2025 (n = ", n_post,
+               " months; Oct 2025 has no CPI data)"),
+        paste0("2015-2019: ", dollar(m_pre, accuracy = 0.01), "/hr | 2021-2025: ", dollar(m_post, accuracy = 0.01), "/hr"),
+        paste0("t = ", sprintf("%.2f", real_wage_test$statistic), ", df = ", sprintf("%.1f", real_wage_test$parameter), ", ", p_txt),
+        ifelse(reject, "Reject H0", "Fail to reject H0"),
+        paste0("After adjusting for inflation into Dec 2025 dollars, average hourly pay was ",
+               dollar(abs(rw_diff), accuracy = 0.01), "/hr ", ifelse(rw_diff >= 0, "higher", "lower"),
+               " in 2021-2025 than in 2015-2019 (95% CI: ", dollar(rw_ci[1], accuracy = 0.01), " to ",
+               dollar(rw_ci[2], accuracy = 0.01), "). ",
+               ifelse(reject,
+                      "A gap this large is very unlikely to be random noise. ",
+                      "We can't rule out that the gap is random noise. "),
+               "One caveat: neighboring months are related, not independent, so the true p-value is somewhat larger than shown; the size of the gap is the main takeaway.")
+      )
     )
   }, striped = TRUE, width = "100%")
   
